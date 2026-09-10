@@ -69,7 +69,14 @@ defmodule NervesZenohd.Application do
         [
           Supervisor.child_spec(
             {MuonTrap.Daemon,
-             [@zenohd_bin, ["--config", @zenohd_config], [name: :zenohd_daemon]]},
+             [
+               @zenohd_bin,
+               ["--config", @zenohd_config],
+               # Route zenohd's stderr into RingLogger. Add
+               # env: [{"RUST_LOG", "zenoh=info"}] here temporarily to see
+               # plugin-load / storage lines during bring-up.
+               [name: :zenohd_daemon, log_output: :info, log_prefix: "zenohd: "]
+             ]},
             id: :zenohd_daemon
           )
         ]
