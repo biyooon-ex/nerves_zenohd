@@ -20,3 +20,8 @@ erl_crash.dump
 # Used to cross-build the zenohd binaries in rootfs_overlay-*/usr/bin/zenohd.
 # Re-clone at the commit noted in README.md instead of tracking it here.
 /zenoh/
+
+# Vendored chrony source checkout, used only to cross-build the chronyd/chronyc
+# binaries in rootfs_overlay-*/usr/{sbin,bin}/. Same toolchain as zenohd
+# (armv7-nerves-linux-gnueabihf). Re-clone at the commit noted in README.md.
+/chrony/

@@ -106,6 +106,116 @@ the Nerves system's OTP major version (this repo pins Erlang 28 / Elixir 1.19
 via `.mise.toml`) — a host/target OTP mismatch makes `mix firmware` refuse to
 build with a clear error, unrelated to the architecture work above.
 
+## NTP (`chrony`)
+
+`rpi2`/`bbb` have no hardware RTC. The stock image's busybox `ntpd` is
+client-only (`CONFIG_FEATURE_NTPD_SERVER` is off) and `nerves_time` (pulled in
+by `nerves_pack`) has no server mode, so this project ships **chrony** to make
+the board both keep its own clock synced *and* serve time to the LAN.
+
+### How auto-start works (same pattern as `zenohd`)
+
+- `lib/nerves_zenohd/application.ex` starts `chronyd` via `MuonTrap.Daemon` as
+  an OTP-supervised child (`chronyd -d -f /etc/chrony.conf`, child `id:
+  :chronyd_daemon`), *before* zenohd so the clock is being disciplined first.
+  `-d` keeps it foreground and logs to stderr, which `MuonTrap` routes into
+  `RingLogger`. If `/usr/sbin/chronyd` isn't present it logs a warning and
+  skips, so a board without the binary still boots.
+- It `File.mkdir_p("/run/chrony")` first — that tmpfs dir holds chrony's pidfile
+  and the local `chronyc` command socket and is empty on every boot.
+- `config/target.exs` sets `config :nerves_time, servers: []` so `nerves_time`'s
+  busybox `ntpd` stays off and only chrony disciplines the clock. `nerves_time`'s
+  boot-time clock clamp (`NervesTime.SystemTime`) and `erlinit update_clock`
+  still run — complementary, they only guarantee "not decades off" before chrony
+  syncs.
+
+### What it does
+
+Client + server, configured in `rootfs_overlay/etc/chrony.conf`:
+
+- upstream sources: `192.168.10.1` (LAN gateway, an IP so it works before DNS)
+  and `ntp.nict.jp`;
+- `allow 192.168.10.0/24` + `local stratum 10` — serves the LAN, and keeps
+  serving (at stratum 11) even when every upstream is unreachable;
+- `makestep 1.0 3` for the large offset a RTC-less board can boot with;
+- `driftfile /data/chrony.drift` (persistent), `pidfile`/socket under
+  `/run/chrony`, `user root` (no `_chrony` user on Nerves), `cmdport 0`.
+
+### File layout
+
+- `rootfs_overlay/etc/chrony.conf` — common overlay, shipped to every target
+  (inert where there's no `chronyd` binary).
+- `rootfs_overlay-bbb/usr/sbin/chronyd`, `rootfs_overlay-rpi2/usr/sbin/chronyd`
+  — per-target, the **same** `armv7-nerves-linux-gnueabihf` binary copied into
+  both trees (identical triple), exactly like `zenohd`. Update both together.
+- `rootfs_overlay-bbb/usr/bin/chronyc`, `rootfs_overlay-rpi2/usr/bin/chronyc`
+  — the client, for on-device debugging (busybox has no `ss`/`netstat`).
+
+### Cross-build
+
+Same approach as the BeagleBone Black `zenohd` cross-build above — same Nerves
+toolchain (`armv7-nerves-linux-gnueabihf`), and like `zenohd` it is **not**
+fetched by `mix deps.get`; the binaries below were built and placed by hand from
+a gitignored `chrony/` checkout (built from release tag `4.9`).
+
+`mix deps.get` only downloads a stub — the real toolchain is unpacked on the
+first `mix firmware`/`mix compile` for the target. Get its path afterwards:
+
+```sh
+export MIX_TARGET=rpi2
+mix firmware                                   # unpacks the toolchain under ~/.nerves/artifacts
+NERVES_TC=$(mix run --no-start -e 'IO.puts(System.get_env("NERVES_TOOLCHAIN"))')
+export CC="$NERVES_TC/bin/armv7-nerves-linux-gnueabihf-gcc"
+"$CC" --version                                # must be armv7-nerves-linux-gnueabihf-gcc, not host gcc
+```
+
+Then build chrony (its `configure` is hand-rolled; `$CC` is read from the env):
+
+```sh
+git clone https://gitlab.com/chrony/chrony.git chrony && cd chrony && git checkout 4.9
+CC="$CC" ./configure --host-machine=armv7l --host-system=Linux \
+  --prefix=/usr --sysconfdir=/etc \
+  --without-nettle --without-nss --without-gnutls --without-tomcrypt \
+  --without-libcap --without-seccomp --without-readline --without-editline --disable-rtc
+grep -E '^CC[[:space:]]*=' Makefile            # sanity: the cross gcc, not "gcc"
+make chronyd chronyc
+file chronyd                                   # ELF 32-bit LSB ... ARM, EABI5 ... interpreter /lib/ld-linux-armhf.so.3
+cd ..
+for t in bbb rpi2; do
+  mkdir -p rootfs_overlay-$t/usr/sbin rootfs_overlay-$t/usr/bin
+  cp chrony/chronyd rootfs_overlay-$t/usr/sbin/chronyd
+  cp chrony/chronyc rootfs_overlay-$t/usr/bin/chronyc
+  chmod +x rootfs_overlay-$t/usr/sbin/chronyd rootfs_overlay-$t/usr/bin/chronyc
+done
+```
+
+glibc note: chrony 4.9 built against this toolchain references
+`__isoc23_fscanf` / `__isoc23_sscanf` / `__isoc23_strtol` at `GLIBC_2.38`.
+`nerves_system_rpi2` 1.32.0 ships glibc 2.38, so it resolves — verified with
+`strings ~/.nerves/artifacts/nerves_system_rpi2-portable-*/staging/lib/libc.so.6 | grep GLIBC_2.38`.
+Re-check that for `bbb` (or any older system) before shipping there.
+
+### Verify
+
+```sh
+MIX_TARGET=rpi2 mix firmware
+unzip -p _build/rpi2_dev/nerves/images/nerves_zenohd.fw data/rootfs.img > /tmp/rootfs.img
+unsquashfs -f -d /tmp/fwroot /tmp/rootfs.img usr/sbin/chronyd etc/chrony.conf
+file /tmp/fwroot/usr/sbin/chronyd   # ELF 32-bit ARM, EABI5 — not aarch64
+MIX_TARGET=rpi2 mix upload 192.168.10.99
+```
+
+On the device (IEx): `Process.whereis(:chronyd_daemon)` is a live pid;
+`RingLogger.grep("chronyd")` shows startup with no `duplicate_child_name` and no
+restart loop; `cmd("ps | grep ntpd")` is empty (nerves_time's ntpd is off);
+`cmd("chronyc tracking")` / `cmd("chronyc sources -v")` show `192.168.10.1` and
+`ntp.nict.jp`; `cmd("date")` jumps to real time within a minute or two.
+
+To prove LAN serving, from another host on `192.168.10.0/24` run
+`sntp 192.168.10.99` — it returns an offset. Cut the board's upstream
+reachability and repeat: it still answers (now at stratum 11), from the
+`local stratum 10` fallback.
+
 ## Targets
 
 Nerves applications produce images for hardware targets based on the

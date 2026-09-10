@@ -19,6 +19,12 @@ config :shoehorn, init: [:nerves_runtime, :nerves_pack]
 # Advance the system clock on devices without real-time clocks.
 config :nerves, :erlinit, update_clock: true
 
+# chrony (started by NervesZenohd.Application) is the only clock discipliner on
+# this device. Disable nerves_time's busybox ntpd so the two don't fight over
+# adjtimex(); nerves_time still runs its boot-time clock clamp
+# (NervesTime.SystemTime), which is complementary and stays enabled.
+config :nerves_time, servers: []
+
 # Configure the device for SSH IEx prompt access and firmware updates
 #
 # * See https://hexdocs.pm/nerves_ssh/readme.html for general SSH configuration
@@ -61,8 +67,8 @@ config :vintage_net,
        # config). Update/remove this if the app moves to different hardware.
        ipv4: %{
          method: :static,
-#         address: "192.168.10.9",
-         address: "192.168.10.10",
+         address: "192.168.10.99",
+#         address: "192.168.10.10",
          prefix_length: 24,
          gateway: "192.168.10.1",
          name_servers: ["192.168.10.1"]
