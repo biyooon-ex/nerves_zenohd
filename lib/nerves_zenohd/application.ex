@@ -105,8 +105,8 @@ defmodule NervesZenohd.Application do
     defp target_children() do
       [
         # Children for all targets except host
-        # Starts a worker by calling: Target.Worker.start_link(arg)
-        # {Target.Worker, arg},
+        # CoreS3 (zenohex_coreS3_check) の get に折り返す queryable
+        {NervesZenohd.Echo, nil}
       ]
     end
   end
