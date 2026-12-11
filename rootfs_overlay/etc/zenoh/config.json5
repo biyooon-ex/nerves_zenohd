@@ -8,6 +8,13 @@
     endpoints: ["tcp/0.0.0.0:7447"]
   },
 
+  // bns (biyooon-ex/bns) reads the router's admin space (`@/*/router`) to
+  // find the live sessions, so it must be readable.
+  adminspace: {
+    enabled: true,
+    permissions: { read: true, write: false }
+  },
+
   // Load the dynamically-linked storage_manager plugin shipped in the overlay
   // at /usr/lib/zenoh/libzenoh_plugin_storage_manager.so. It MUST be built from
   // the same zenoh commit + toolchain as /usr/bin/zenohd or zenohd rejects it.
@@ -21,14 +28,20 @@
       volumes: {
         // In-memory volume: holds values as long as this zenohd process runs.
         // Switch to a rocksdb/fs volume (needs its own backend .so + a writable
-        // path) if MigSVtree.Handoff state must survive a zenohd restart.
+        // path) if migsvtree / bns state must survive a zenohd restart.
         memory: {}
       },
       storages: {
-        // MigSVtree.Handoff puts keys under "Elixir.MigSVtree.Handoff/..."
-        // (to_string(MigSVtree.Handoff)). One storage covers state/module/term.
-        handoff: {
-          key_expr: "Elixir.MigSVtree.Handoff/**",
+        // migsvtree 0.2 (worker state "migsvtree/v0.2/state/<name>", handoffs
+        // "migsvtree/v0.2/handoff/<buid>/<key>", ...). The prefix changes with
+        // the version, hence migsvtree/**. See migsvtree's README.
+        migsvtree: {
+          key_expr: "migsvtree/**",
+          volume: "memory"
+        },
+        // bns name records ("bns/v1/name/<blid>/<buid>"). See bns's README.
+        bns: {
+          key_expr: "bns/**",
           volume: "memory"
         }
       }

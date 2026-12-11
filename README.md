@@ -15,10 +15,15 @@ architecture/libc triple.
 - `config/config.exs` merges `rootfs_overlay/` (common files: `etc/zenoh/config.json5`)
   with `rootfs_overlay-#{Mix.target()}/` (per-target: `usr/bin/zenohd`), keeping
   only overlay directories that actually exist on disk.
-- The `zenohd` binaries were cross-built from
-  [eclipse-zenoh/zenoh](https://github.com/eclipse-zenoh/zenoh) @ `e096c6ba2`.
-  That source checkout isn't tracked here (see `.gitignore`) — re-clone it at
-  that commit to rebuild any of the binaries below.
+- The `zenohd` binaries and the storage_manager plugin
+  (`usr/lib/zenoh/libzenoh_plugin_storage_manager.so`) were cross-built from
+  [eclipse-zenoh/zenoh](https://github.com/eclipse-zenoh/zenoh) tag `1.10.2`
+  (2026-12-11; before that `e096c6ba2`, 1.7.1 + 13 commits), with the Rust
+  toolchain the tag pins in `rust-toolchain.toml` (1.97.1). That source checkout
+  isn't tracked here (see `.gitignore`) — re-clone it at that tag to rebuild any
+  of the binaries below. 1.10.2 is the version migsvtree 0.2 / bns are tested
+  with; their requirements (`migsvtree/**` and `bns/**` storages, a readable
+  admin space) are in `rootfs_overlay/etc/zenoh/config.json5`.
 
 Bundled so far: `bbb` (armv7, cross-built and verified on real hardware —
 see below), `rpi2` (armv7, same toolchain triple as bbb — see below).
@@ -46,6 +51,21 @@ was needed — the `bbb` binary was simply copied into
 MIX_TARGET=rpi2 mix deps.get   # downloads nerves_toolchain_armv7_nerves_linux_gnueabihf + nerves_system_rpi2
 MIX_TARGET=rpi2 mix firmware   # bundles rootfs_overlay/ + rootfs_overlay-rpi2/
 MIX_TARGET=rpi2 mix burn       # or mix upload for an existing device
+```
+
+If `mix upload` hangs or fails when run from a non-interactive environment
+(a script, an editor's task runner, an AI agent's shell), use the plain ssh
+pipe instead. `mix upload` runs ssh under `script(1)` to get a pty
+(`InteractiveCmd`); without a terminal that either fails at once
+(`script: tcgetattr/ioctl: Operation not supported on socket`) or, as on
+2026-12-11, hangs with no progress. With `ControlMaster auto` in
+`~/.ssh/config`, the hung upload is also the connection master, so every
+other ssh session to the board hangs too until it is killed (remove the
+stale `~/.ssh/mux-*` socket afterwards). The plain pipe works with or without
+connection sharing:
+
+```sh
+cat _build/rpi2_dev/nerves/images/nerves_zenohd.fw | ssh -s 192.168.10.99 fwup
 ```
 
 ## BeagleBone Black (`armv7-nerves-linux-gnueabihf`)
@@ -76,19 +96,28 @@ of reused.
    linker = "/Users/<you>/.nerves/artifacts/nerves_toolchain_armv7_nerves_linux_gnueabihf-darwin_arm-13.2.0/bin/armv7-nerves-linux-gnueabihf-gcc"
    ar     = "/Users/<you>/.nerves/artifacts/nerves_toolchain_armv7_nerves_linux_gnueabihf-darwin_arm-13.2.0/bin/armv7-nerves-linux-gnueabihf-ar"
    ```
-4. **Cross-build just the `zenohd` binary** from the vendored `zenoh/` checkout:
+4. **Cross-build `zenohd` and the storage_manager plugin** from the vendored
+   `zenoh/` checkout, **in one cargo invocation**: zenohd refuses a plugin built
+   with different zenoh features, and building them separately unifies the
+   features differently.
    ```sh
    cd zenoh
-   cargo build --release --bin zenohd --target armv7-unknown-linux-gnueabihf
-   # Finished `release` profile [optimized] target(s) in 3m 20s
+   rustup toolchain install 1.97.1 --profile minimal -t armv7-unknown-linux-gnueabihf
+   cargo build --release --target armv7-unknown-linux-gnueabihf \
+     -p zenohd -p zenoh-plugin-storage-manager
+   # (1.10.2: about 6 min on an M-series Mac)
    ```
 5. **Verify the architecture and drop it into the overlay**:
    ```sh
    file target/armv7-unknown-linux-gnueabihf/release/zenohd
    # ELF 32-bit LSB pie executable, ARM, EABI5 version 1 (SYSV), dynamically
    # linked, interpreter /lib/ld-linux-armhf.so.3, for GNU/Linux 5.4.255
-   mkdir -p ../rootfs_overlay-bbb/usr/bin
-   cp target/armv7-unknown-linux-gnueabihf/release/zenohd ../rootfs_overlay-bbb/usr/bin/zenohd
+   for t in bbb rpi2; do
+     mkdir -p ../rootfs_overlay-$t/usr/bin ../rootfs_overlay-$t/usr/lib/zenoh
+     cp target/armv7-unknown-linux-gnueabihf/release/zenohd ../rootfs_overlay-$t/usr/bin/zenohd
+     cp target/armv7-unknown-linux-gnueabihf/release/libzenoh_plugin_storage_manager.so \
+       ../rootfs_overlay-$t/usr/lib/zenoh/
+   done
    ```
 6. **Build and check the firmware** the same way as any other target:
    ```sh
